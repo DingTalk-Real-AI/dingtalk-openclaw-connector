@@ -218,9 +218,11 @@ describe("reply-dispatcher", () => {
     expect(mockIsQpsLimitError).toHaveBeenCalledWith(qpsError);
   });
 
-  // 回归测试：非 QPS 错误路径保持原有行为——发送兜底消息，
-  // 避免 QPS 修复过程中误伤了真正的错误兜底逻辑。
-  it("DOES send fallback error message when streamAICard throws a non-QPS error", async () => {
+  it.each([
+    { description: "a descriptive error", message: "Some unexpected error", warnings: 1 },
+    { description: "an empty error", message: "", warnings: 0 },
+    { description: "a whitespace-only error", message: " \t ", warnings: 0 },
+  ])("sends $warnings fallback warnings for $description during a partial card update", async ({ message, warnings }) => {
     const { createDingtalkReplyDispatcher } = await import(
       "../../src/reply-dispatcher"
     );
@@ -241,7 +243,7 @@ describe("reply-dispatcher", () => {
       sessionWebhook: "http://webhook",
     });
 
-    const otherError: any = new Error("Some unexpected error");
+    const otherError = new Error(message);
     // 无 response.status，isQpsLimitError 返回 false
     mockStreamAICard.mockRejectedValueOnce(otherError);
 
@@ -251,10 +253,41 @@ describe("reply-dispatcher", () => {
     await result.replyOptions.onPartialReply?.({ text: "partial-other" });
 
     expect(mockStreamAICard).toHaveBeenCalledTimes(1);
-    // 非 QPS 错误路径：fallback 消息应被发送
-    expect(mockSendMessage).toHaveBeenCalled();
-    const [, , fallbackText] = mockSendMessage.mock.calls[0];
-    expect(fallbackText).toMatch(/消息发送失败/);
+    expect(mockSendMessage).toHaveBeenCalledTimes(warnings);
+    if (warnings > 0) {
+      expect(mockSendMessage.mock.calls[0]?.[2]).toMatch(/消息发送失败/);
+    }
+  });
+
+  it("still warns when sending the final text fails without an error message", async () => {
+    mockResolveDingtalkAccount.mockReturnValue({
+      accountId: "acc-1",
+      config: { debug: false, streaming: true, groupReplyMode: "text" },
+    });
+    mockSendTextMessage.mockRejectedValueOnce(new Error(""));
+    const { createDingtalkReplyDispatcher } = await import("../../src/reply-dispatcher");
+    const runtime = {
+      log: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    };
+    const result = createDingtalkReplyDispatcher({
+      cfg: {} as any,
+      agentId: "a1",
+      runtime: runtime as any,
+      conversationId: "conv-1",
+      senderId: "user-1",
+      isDirect: false,
+      sessionWebhook: "http://webhook",
+    });
+
+    await result.dispatcherOptions.deliver({ text: "final reply" }, { kind: "final" });
+
+    expect(mockSendTextMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendMessage.mock.calls[0]?.[2]).toMatch(/消息发送失败/);
   });
 
   it("onIdle sends group visibleReplies hint when no outbound and cfg lacks automatic", async () => {

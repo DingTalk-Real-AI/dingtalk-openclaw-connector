@@ -1072,8 +1072,12 @@ export function createDingtalkReplyDispatcher(params: CreateDingtalkReplyDispatc
                   `[DingTalk][onPartialReply] AI Card 流式更新遇到 QPS 限流，已在内部退避重试；本次跳过，等待下一次 partial 更新补齐内容`,
                 );
               } else {
-                log.error(`[DingTalk][onPartialReply] ❌ AI Card 更新失败：${err.message}`);
-                await sendFallbackErrorMessage('sendMessage', err.message);
+                const message = typeof err === 'string' ? err : err?.message;
+                log.error(`[DingTalk][onPartialReply] ❌ AI Card 更新失败：${String(err)}`);
+                // 中间更新失败时，后续更新或最终回复仍可能成功。无详细错误时保留日志即可。
+                if (typeof message === 'string' && message.trim()) {
+                  await sendFallbackErrorMessage('sendMessage', message);
+                }
               }
             }
           } else {
