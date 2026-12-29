@@ -10,6 +10,7 @@ const mockSendMessage = vi.hoisted(() => vi.fn());
 const mockSendTextMessage = vi.hoisted(() => vi.fn());
 const mockSendMarkdownMessage = vi.hoisted(() => vi.fn());
 const mockGetOapiAccessToken = vi.hoisted(() => vi.fn());
+const mockProcessRawMediaPaths = vi.hoisted(() => vi.fn(async (s: string) => s));
 
 vi.mock("openclaw/plugin-sdk/channel-outbound", () => ({
   createReplyPrefixOptions: vi.fn(() => ({
@@ -60,6 +61,10 @@ vi.mock("../../src/services/media/file.ts", () => ({
   uploadAndReplaceFileMarkers: vi.fn(async (s: string) => s),
 }));
 
+vi.mock("../../src/services/media", () => ({
+  processRawMediaPaths: mockProcessRawMediaPaths,
+}));
+
 vi.mock("../../src/utils/token.ts", () => ({
   getAccessToken: vi.fn(),
   getOapiAccessToken: mockGetOapiAccessToken,
@@ -73,6 +78,7 @@ describe("reply-dispatcher", () => {
       config: { debug: false, streaming: true },
     });
     mockGetOapiAccessToken.mockResolvedValue(null);
+    mockProcessRawMediaPaths.mockImplementation(async (s: string) => s);
     mockCreateAICardForTarget.mockResolvedValue({
       cardInstanceId: "c1",
       accessToken: "tk",
@@ -325,5 +331,50 @@ describe("reply-dispatcher", () => {
     await args.onIdle();
 
     expect(mockSendMarkdownMessage).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates sequential and concurrent final replies with raw media paths before re-uploading", async () => {
+    mockResolveDingtalkAccount.mockReturnValue({
+      accountId: "acc-1",
+      config: { debug: false, streaming: false },
+    });
+    mockGetOapiAccessToken.mockResolvedValue("oapi-token");
+    let uploadCount = 0;
+    mockProcessRawMediaPaths.mockImplementation(async (input: string) => {
+      uploadCount += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return input.replace("/tmp/test.png", `media_id_${uploadCount}`);
+    });
+    const { createDingtalkReplyDispatcher } = await import(
+      "../../src/reply-dispatcher"
+    );
+    const runtime = {
+      log: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    };
+    const { dispatcherOptions } = createDingtalkReplyDispatcher({
+      cfg: {} as any,
+      agentId: "a1",
+      runtime: runtime as any,
+      conversationId: "conv-1",
+      senderId: "user-1",
+      isDirect: true,
+      sessionWebhook: "http://webhook",
+    });
+
+    const payload = { text: "Attachment: /tmp/test.png" };
+    // Concurrent duplicate finals arriving while processRawMediaPaths is in flight
+    await Promise.all([
+      dispatcherOptions.deliver(payload, { kind: "final" }),
+      dispatcherOptions.deliver(payload, { kind: "final" }),
+    ]);
+    // Sequential duplicate final arriving after delivery completed
+    await dispatcherOptions.deliver(payload, { kind: "final" });
+
+    expect(mockProcessRawMediaPaths).toHaveBeenCalledTimes(1);
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
   });
 });

@@ -148,6 +148,7 @@ export function createDingtalkReplyDispatcher(params: CreateDingtalkReplyDispatc
   let currentCardTarget: AICardTarget | null = null;
   let accumulatedText = "";
   const deliveredFinalTexts = new Set<string>();
+  const pendingFinalTexts = new Set<string>();
 
   /** 本轮是否已向用户发出过可见回复（final / 流式更新 / 错误兜底等） */
   let outboundUserVisibleThisTurn = false;
@@ -747,6 +748,7 @@ export function createDingtalkReplyDispatcher(params: CreateDingtalkReplyDispatc
         log.info(`[DingTalk][onReplyStart] 开始回复，流式 enabled=${streamingEnabled}`);
         // 每次 onReplyStart 都是全新的回复周期，清空去重集合
         deliveredFinalTexts.clear();
+        pendingFinalTexts.clear();
         outboundUserVisibleThisTurn = false;
         idleConfigNudgeSent = false;
         if (streamingEnabled) {
@@ -761,8 +763,22 @@ export function createDingtalkReplyDispatcher(params: CreateDingtalkReplyDispatc
       deliver: async (payload, info) => {
         if (stopped) return;
         let text = labelReply(payload.text ?? "");
-        
+        const rawText = text;
+        const isTrackedFinal = info?.kind === "final" && Boolean(rawText.trim());
+
         log.info(`[DingTalk][deliver] 被调用：kind=${info?.kind}, textLength=${text.length}, hasText=${Boolean(text.trim())}`);
+
+        // Deduplicate final replies BEFORE processRawMediaPaths uploads/sends media
+        // and mutates text with a fresh media_id; add to pendingFinalTexts synchronously
+        // before the first await to guard concurrent duplicate finals as well.
+        if (isTrackedFinal && (deliveredFinalTexts.has(rawText) || pendingFinalTexts.has(rawText))) {
+          log.info(`[DingTalk][deliver] 跳过重复 final（媒体处理前去重）：textLength=${rawText.length}`);
+          return;
+        }
+        if (isTrackedFinal) {
+          pendingFinalTexts.add(rawText);
+        }
+        try {
         log.debug(`[DingTalk][deliver] payload keys=${Object.keys(payload).join(',')}, info.kind=${info?.kind}`);
         
         // ✅ 在 final 响应时，先处理裸露的文件路径
@@ -898,6 +914,7 @@ export function createDingtalkReplyDispatcher(params: CreateDingtalkReplyDispatc
             accumulatedText = text;
             log.info(`[DingTalk][deliver] 调用 closeStreaming 完成 AI Card`);
             await closeStreaming();
+            deliveredFinalTexts.add(rawText);
             deliveredFinalTexts.add(text);
             return;
           } else {
@@ -957,6 +974,7 @@ export function createDingtalkReplyDispatcher(params: CreateDingtalkReplyDispatc
             outboundUserVisibleThisTurn = true;
             await notifyFinal(text, undefined, [...new Set(messageIds)]);
             log.info(`[DingTalk][deliver] ✅ 非流式发送成功`);
+            deliveredFinalTexts.add(rawText);
             deliveredFinalTexts.add(text);
           } catch (error: any) {
             log.error(`[DingTalk][deliver] ❌ 非流式发送失败：${error.message}`);
@@ -967,6 +985,11 @@ export function createDingtalkReplyDispatcher(params: CreateDingtalkReplyDispatc
             await sendFallbackErrorMessage('sendMessage', error.message);
           }
           return;
+        }
+        } finally {
+          if (isTrackedFinal) {
+            pendingFinalTexts.delete(rawText);
+          }
         }
       },
       onError: async (error, info) => {
